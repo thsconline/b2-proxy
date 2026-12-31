@@ -104,6 +104,7 @@ function createB2Url(env, filename) {
  * - Range requests are passed directly to B2.
  */
  
+
 async function getB2Object(request, env, filename) {
 
     /*
@@ -113,9 +114,8 @@ async function getB2Object(request, env, filename) {
         return new Response(null, {
             status: 200,
             headers: {
-                "Content-Type": "application/pdf",
-                "Accept-Ranges": "bytes",
-                "Cache-Control": PDF_CACHE_CONTROL
+                "Content-Type": "application/json",
+                "Cache-Control": "no-store"
             }
         });
     }
@@ -157,16 +157,54 @@ async function getB2Object(request, env, filename) {
         const response = await fetch(signedRequest);
 
         /*
-         * Normal GET.
+         * B2 returned an error.
          */
-        if (!isRangeRequest) {
-            return response;
+        if (!response.ok) {
+            const errorBody = await response.text();
+
+            return new Response(
+                JSON.stringify({
+                    success: false,
+                    filename,
+                    b2Url: url.toString(),
+                    requestedRange: range || null,
+                    status: response.status,
+                    b2Response: errorBody
+                }, null, 2),
+                {
+                    status: 502,
+                    headers: {
+                        "Content-Type": "application/json",
+                        "Cache-Control": "no-store"
+                    }
+                }
+            );
         }
 
         /*
-         * Successful partial response.
+         * Validate partial response.
          */
-        if (response.status === 206) {
+        if (isRangeRequest) {
+
+            if (response.status !== 206) {
+                await response.body?.cancel();
+
+                return new Response(
+                    JSON.stringify({
+                        success: false,
+                        error: "B2 did not return Partial Content",
+                        filename,
+                        requestedRange: range,
+                        status: response.status
+                    }, null, 2),
+                    {
+                        status: 502,
+                        headers: {
+                            "Content-Type": "application/json"
+                        }
+                    }
+                );
+            }
 
             const contentRange =
                 response.headers.get("Content-Range");
@@ -176,74 +214,96 @@ async function getB2Object(request, env, filename) {
                     /^bytes (\d+)-(\d+)\/(\d+)$/
                 );
 
-            if (match) {
-                const requestedMatch = range.match(
-                    /^bytes=(\d+)-(\d+)$/
-                );
-
-                if (
-                    requestedMatch &&
-                    Number(match[1]) === Number(requestedMatch[1]) &&
-                    Number(match[2]) === Number(requestedMatch[2])
-                ) {
-                    return response;
-                }
-            }
-
-            await response.body?.cancel();
-
-            return new Response(
-                "Invalid Content-Range returned by Backblaze.",
-                { status: 502 }
+            const requestedMatch = range.match(
+                /^bytes=(\d+)-(\d+)$/
             );
+
+            if (
+                !match ||
+                !requestedMatch ||
+                Number(match[1]) !== Number(requestedMatch[1]) ||
+                Number(match[2]) !== Number(requestedMatch[2])
+            ) {
+                await response.body?.cancel();
+
+                return new Response(
+                    JSON.stringify({
+                        success: false,
+                        error: "Invalid Content-Range",
+                        filename,
+                        requestedRange: range,
+                        actualContentRange: contentRange
+                    }, null, 2),
+                    {
+                        status: 502,
+                        headers: {
+                            "Content-Type": "application/json"
+                        }
+                    }
+                );
+            }
         }
 
         /*
-         * B2 returned an error.
+         * Read actual B2 file bytes.
          */
-		if (response.status !== 200) {
-			const errorBody = await response.text();
+        const arrayBuffer = await response.arrayBuffer();
 
-			return new Response(
-				JSON.stringify({
-					error: "Backblaze B2 request failed",
-					status: response.status,
-					filename: filename,
-					b2Url: url.toString(),
-					requestedRange: range || null,
-					b2Response: errorBody
-				}, null, 2),
-				{
-					status: response.status,
-					headers: {
-						"Content-Type": "application/json"
-					}
-				}
-			);
-		}
+        const bytes = new Uint8Array(arrayBuffer);
 
         /*
-         * B2 ignored the Range header.
+         * Convert bytes to Base64.
          */
-        await response.body?.cancel();
+        let binary = "";
 
+        const CHUNK_SIZE = 32768;
+
+        for (
+            let i = 0;
+            i < bytes.length;
+            i += CHUNK_SIZE
+        ) {
+            binary += String.fromCharCode(
+                ...bytes.subarray(i, i + CHUNK_SIZE)
+            );
+        }
+
+        const base64 = btoa(binary);
+
+        /*
+         * Return diagnostic JSON.
+         */
         return new Response(
-            "Backblaze did not honour the Range request.",
+            JSON.stringify({
+                success: true,
+                filename,
+                b2Url: url.toString(),
+                requestedRange: range || null,
+                b2Status: response.status,
+                contentRange: response.headers.get("Content-Range"),
+                contentLength: bytes.length,
+                pdfSignature: binary.substring(0, 8),
+                base64
+            }, null, 2),
             {
-                status: 502,
+                status: 200,
                 headers: {
-                    "Content-Type": "text/plain"
+                    "Content-Type": "application/json; charset=utf-8",
+                    "Cache-Control": "no-store"
                 }
             }
         );
     }
 
     return new Response(
-        "Unable to retrieve PDF byte range.",
+        JSON.stringify({
+            success: false,
+            error: "Unable to retrieve PDF"
+        }),
         {
             status: 502,
             headers: {
-                "Content-Type": "text/plain"
+                "Content-Type": "application/json"
             }
         }
     );
