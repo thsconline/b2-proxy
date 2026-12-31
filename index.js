@@ -104,33 +104,54 @@ function createB2Url(env, filename) {
  * - Range requests are passed directly to B2.
  */
  
+async function getPDFSize() {
+
+    const sizeRequest = new Request(request.url, {
+        method: "HEAD"
+    });
+
+    const response = await getB2Object(
+        sizeRequest,
+        env,
+        pdfFilename
+    );
+
+    if (!response.ok) {
+        return {
+            error: response
+        };
+    }
+
+    const totalBytes = Number(
+        response.headers.get("Content-Length")
+    );
+
+    if (!Number.isFinite(totalBytes) || totalBytes <= 0) {
+        return {
+            error: new Response(
+                "Unable to determine PDF size from B2 HEAD response",
+                { status: 502 }
+            )
+        };
+    }
+
+    return {
+        totalBytes
+    };
+}
+ 
+
 
 async function getB2Object(request, env, filename) {
-
-    /*
-     * Never make a HEAD request to Backblaze.
-     */
-    if (request.method === "HEAD") {
-        return new Response(null, {
-            status: 200,
-            headers: {
-                "Content-Type": "application/json",
-                "Cache-Control": "no-store"
-            }
-        });
-    }
 
     const url = createB2Url(env, filename);
 
     const headers = filterHeaders(request.headers, env);
 
     const range = headers.get("Range");
-	console.log("B2 REQUEST DEBUG:", {
-		filename,
-		incomingRange: request.headers.get("Range"),
-		filteredRange: range
-	});
-    const isRangeRequest = !!range;
+
+    const isRangeRequest =
+        request.method === "GET" && !!range;
 
     const client = new AwsClient({
         accessKeyId: env.B2_APPLICATION_KEY_ID,
@@ -145,70 +166,37 @@ async function getB2Object(request, env, filename) {
     ) {
 
         /*
-         * Create a fresh signed request.
+         * Sign the actual requested method.
+         * HEAD requests are now sent to B2.
          */
         const signedRequest = await client.sign(
             url.toString(),
             {
-                method: "GET",
+                method: request.method,
                 headers: new Headers(headers)
             }
         );
 
-        /*
-         * Fetch from B2.
-         */
         const response = await fetch(signedRequest);
 
         /*
-         * B2 returned an error.
+         * HEAD: Return B2 metadata directly.
          */
-        if (!response.ok) {
-            const errorBody = await response.text();
+        if (request.method === "HEAD") {
+            return response;
+        }
 
-            return new Response(
-                JSON.stringify({
-                    success: false,
-                    filename,
-                    b2Url: url.toString(),
-                    requestedRange: range || null,
-                    status: response.status,
-                    b2Response: errorBody
-                }, null, 2),
-                {
-                    status: 502,
-                    headers: {
-                        "Content-Type": "application/json",
-                        "Cache-Control": "no-store"
-                    }
-                }
-            );
+        /*
+         * Normal GET.
+         */
+        if (!isRangeRequest) {
+            return response;
         }
 
         /*
          * Validate partial response.
          */
-        if (isRangeRequest) {
-
-            if (response.status !== 206) {
-                await response.body?.cancel();
-
-                return new Response(
-                    JSON.stringify({
-                        success: false,
-                        error: "B2 did not return Partial Content",
-                        filename,
-                        requestedRange: range,
-                        status: response.status
-                    }, null, 2),
-                    {
-                        status: 502,
-                        headers: {
-                            "Content-Type": "application/json"
-                        }
-                    }
-                );
-            }
+        if (response.status === 206) {
 
             const contentRange =
                 response.headers.get("Content-Range");
@@ -223,95 +211,64 @@ async function getB2Object(request, env, filename) {
             );
 
             if (
-                !match ||
-                !requestedMatch ||
-                Number(match[1]) !== Number(requestedMatch[1]) ||
-                Number(match[2]) !== Number(requestedMatch[2])
+                match &&
+                requestedMatch &&
+                Number(match[1]) === Number(requestedMatch[1]) &&
+                Number(match[2]) === Number(requestedMatch[2])
             ) {
-                await response.body?.cancel();
-
-                return new Response(
-                    JSON.stringify({
-                        success: false,
-                        error: "Invalid Content-Range",
-                        filename,
-                        requestedRange: range,
-                        actualContentRange: contentRange
-                    }, null, 2),
-                    {
-                        status: 502,
-                        headers: {
-                            "Content-Type": "application/json"
-                        }
-                    }
-                );
+                return response;
             }
-        }
 
-        /*
-         * Read actual B2 file bytes.
-         */
-        const arrayBuffer = await response.arrayBuffer();
+            await response.body?.cancel();
 
-        const bytes = new Uint8Array(arrayBuffer);
-
-        /*
-         * Convert bytes to Base64.
-         */
-        let binary = "";
-
-        const CHUNK_SIZE = 32768;
-
-        for (
-            let i = 0;
-            i < bytes.length;
-            i += CHUNK_SIZE
-        ) {
-            binary += String.fromCharCode(
-                ...bytes.subarray(i, i + CHUNK_SIZE)
+            return new Response(
+                "Invalid Content-Range returned by B2.",
+                { status: 502 }
             );
         }
 
-        const base64 = btoa(binary);
+        /*
+         * B2 returned an error.
+         */
+        if (response.status !== 200) {
+
+            const errorBody = await response.text();
+
+            return new Response(
+                JSON.stringify({
+                    error: "B2 request failed",
+                    status: response.status,
+                    filename,
+                    b2Url: url.toString(),
+                    requestedRange: range,
+                    b2Response: errorBody
+                }, null, 2),
+                {
+                    status: 502,
+                    headers: {
+                        "Content-Type": "application/json"
+                    }
+                }
+            );
+        }
 
         /*
-         * Return diagnostic JSON.
+         * B2 ignored the Range header.
          */
+        await response.body?.cancel();
+
         return new Response(
-            JSON.stringify({
-                success: true,
-                filename,
-                b2Url: url.toString(),
-                requestedRange: range || null,
-                b2Status: response.status,
-                contentRange: response.headers.get("Content-Range"),
-                contentLength: bytes.length,
-                pdfSignature: binary.substring(0, 8),
-                base64
-            }, null, 2),
-            {
-                status: 200,
-                headers: {
-                    "Content-Type": "application/json; charset=utf-8",
-                    "Cache-Control": "no-store"
-                }
-            }
+            "B2 did not honour the Range request.",
+            { status: 502 }
         );
     }
 
     return new Response(
-        JSON.stringify({
-            success: false,
-            error: "Unable to retrieve PDF"
-        }),
-        {
-            status: 502,
-            headers: {
-                "Content-Type": "application/json"
-            }
-        }
+        "Unable to retrieve PDF byte range.",
+        { status: 502 }
     );
 }
+
 
 
 export default {
@@ -453,45 +410,41 @@ export default {
          * Retrieve just one byte from B2.
          * Content-Range provides the complete PDF size.
          */
-        async function getPDFSize() {
-            const sizeRequest = new Request(request.url, {
-                method: "GET",
-                headers: {
-                    Range: "bytes=0-0"
-                }
-            });
+			async function getPDFSize() {
 
-            const response = await getB2Object(
-                sizeRequest,
-                env,
-                pdfFilename
-            );
+				const sizeRequest = new Request(request.url, {
+					method: "HEAD"
+				});
 
-            if (response.status !== 206) {
-                return {
-                    error: response
-                };
-            }
+				const response = await getB2Object(
+					sizeRequest,
+					env,
+					pdfFilename
+				);
 
-            const contentRange =
-                response.headers.get("Content-Range");
+				if (!response.ok) {
+					return {
+						error: response
+					};
+				}
 
-            const match = contentRange &&
-                contentRange.match(/^bytes 0-0\/(\d+)$/);
+				const totalBytes = Number(
+					response.headers.get("Content-Length")
+				);
 
-            if (!match) {
-                return {
-                    error: new Response(
-                        "Unable to determine PDF size",
-                        { status: 502 }
-                    )
-                };
-            }
+				if (!Number.isFinite(totalBytes) || totalBytes <= 0) {
+					return {
+						error: new Response(
+							"Unable to determine PDF size from B2 HEAD response",
+							{ status: 502 }
+						)
+					};
+				}
 
-            return {
-                totalBytes: Number(match[1])
-            };
-        }
+				return {
+					totalBytes
+				};
+			}
 
         /*
          * ============================================================
