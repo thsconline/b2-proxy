@@ -125,7 +125,11 @@ async function getB2Object(request, env, filename) {
     const headers = filterHeaders(request.headers, env);
 
     const range = headers.get("Range");
-
+	console.log("B2 REQUEST DEBUG:", {
+		filename,
+		incomingRange: request.headers.get("Range"),
+		filteredRange: range
+	});
     const isRangeRequest = !!range;
 
     const client = new AwsClient({
@@ -617,6 +621,20 @@ export default {
 				}
 			});
 
+			console.log("FRAGMENT DEBUG:", {
+				originalURL: request.url,
+				filename,
+				pdfFilename,
+				fragmentIndex,
+				totalBytes: size.totalBytes,
+				fragmentCount,
+				fragmentSize,
+				start,
+				end,
+				generatedRange: `bytes=${start}-${end}`
+			});
+
+			
 			const response = await getB2Object(
 				rangeRequest,
 				env,
