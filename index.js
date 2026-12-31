@@ -1,3 +1,4 @@
+
 import { AwsClient } from "aws4fetch";
 
 const UNSIGNABLE_HEADERS = [
@@ -11,11 +12,6 @@ const UNSIGNABLE_HEADERS = [
     "if-unmodified-since"
 ];
 
-const HTTPS_PROTOCOL = "https:";
-const HTTPS_PORT = "443";
-
-const RANGE_RETRY_ATTEMPTS = 3;
-
 const ALLOWED_ORIGINS = new Set([
     "https://thsconline.github.io",
     "https://www.thsconline.net"
@@ -26,6 +22,16 @@ const ALLOWED_ORIGINS = new Set([
 const PDF_CACHE_CONTROL = "public, max-age=3600, s-maxage=86400";
 const COUNT_CACHE_CONTROL = "public, max-age=3600, s-maxage=86400";
 
+const TARGET_FRAGMENT_SIZE = 4 * 1024 * 1024;
+const MAX_FRAGMENTS = 10;
+
+
+/*
+ * ============================================================
+ * CORS
+ * ============================================================
+ */
+
 function getCorsHeaders(request) {
     const origin = request.headers.get("Origin");
     const headers = new Headers();
@@ -33,6 +39,7 @@ function getCorsHeaders(request) {
     if (origin && ALLOWED_ORIGINS.has(origin)) {
         headers.set("Access-Control-Allow-Origin", origin);
         headers.set("Vary", "Origin");
+
         headers.set(
             "Access-Control-Expose-Headers",
             "Accept-Ranges, Content-Length, Content-Range, Content-Type, ETag, Last-Modified"
@@ -41,6 +48,7 @@ function getCorsHeaders(request) {
 
     return headers;
 }
+
 
 function addCorsHeaders(response, request) {
     const headers = new Headers(response.headers);
@@ -57,8 +65,10 @@ function addCorsHeaders(response, request) {
     });
 }
 
+
 function addCacheControl(response, cacheControl) {
     const headers = new Headers(response.headers);
+
     headers.set("Cache-Control", cacheControl);
 
     return new Response(response.body, {
@@ -68,43 +78,89 @@ function addCacheControl(response, cacheControl) {
     });
 }
 
+
+/*
+ * ============================================================
+ * B2 HELPERS
+ * ============================================================
+ */
+
 function filterHeaders(headers, env) {
     return new Headers(
         Array.from(headers.entries()).filter(([name]) =>
             !(
-                UNSIGNABLE_HEADERS.includes(name) ||
-                name.startsWith("cf-") ||
-                ("ALLOWED_HEADERS" in env &&
-                    !env.ALLOWED_HEADERS.includes(name))
+                UNSIGNABLE_HEADERS.includes(name.toLowerCase()) ||
+                name.toLowerCase().startsWith("cf-") ||
+                (
+                    "ALLOWED_HEADERS" in env &&
+                    !env.ALLOWED_HEADERS.includes(name.toLowerCase())
+                )
             )
         )
     );
 }
+
 
 function createB2Url(env, filename) {
     const url = new URL(
         `https://${env.B2_ENDPOINT}/${encodeURIComponent(filename)}`
     );
 
-    url.protocol = HTTPS_PROTOCOL;
-    url.port = HTTPS_PORT;
+    url.protocol = "https:";
+    url.port = "443";
     url.hostname = `${env.BUCKET_NAME}.${env.B2_ENDPOINT}`;
 
     return url;
 }
 
-/**
- * Fetch an actual file from Backblaze B2.
+
+/*
+ * ============================================================
+ * GET B2 OBJECT
+ * ============================================================
  *
- * IMPORTANT:
- * - Only GET requests reach B2.
- * - HEAD requests are handled locally.
- * - No bucket listing.
- * - No metadata request.
- * - Range requests are passed directly to B2.
+ * Supports:
+ * GET  - Complete PDF or browser Range request.
+ * HEAD - B2 object metadata.
  */
- 
-async function getPDFSize() {
+
+async function getB2Object(request, env, filename) {
+
+    const url = createB2Url(env, filename);
+
+    const headers = filterHeaders(
+        request.headers,
+        env
+    );
+
+    const client = new AwsClient({
+        accessKeyId: env.B2_APPLICATION_KEY_ID,
+        secretAccessKey: env.B2_APPLICATION_KEY,
+        service: "s3"
+    });
+
+    const signedRequest = await client.sign(
+        url.toString(),
+        {
+            method: request.method,
+            headers: new Headers(headers)
+        }
+    );
+
+    return await fetch(signedRequest);
+}
+
+
+/*
+ * ============================================================
+ * GET PDF SIZE
+ * ============================================================
+ *
+ * Uses HEAD.
+ * Downloads zero PDF bytes.
+ */
+
+async function getPDFSize(env, filename, request) {
 
     const sizeRequest = new Request(request.url, {
         method: "HEAD"
@@ -113,7 +169,7 @@ async function getPDFSize() {
     const response = await getB2Object(
         sizeRequest,
         env,
-        pdfFilename
+        filename
     );
 
     if (!response.ok) {
@@ -126,10 +182,13 @@ async function getPDFSize() {
         response.headers.get("Content-Length")
     );
 
-    if (!Number.isFinite(totalBytes) || totalBytes <= 0) {
+    if (
+        !Number.isSafeInteger(totalBytes) ||
+        totalBytes <= 0
+    ) {
         return {
             error: new Response(
-                "Unable to determine PDF size from B2 HEAD response",
+                "Unable to determine PDF size from B2 HEAD response.",
                 { status: 502 }
             )
         };
@@ -139,146 +198,63 @@ async function getPDFSize() {
         totalBytes
     };
 }
- 
 
 
-async function getB2Object(request, env, filename) {
+/*
+ * ============================================================
+ * STREAM COMPLETE PDF
+ * ============================================================
+ *
+ * Streams directly from B2.
+ * Preserves browser Range requests.
+ * Does not buffer the PDF.
+ */
 
-    const url = createB2Url(env, filename);
+async function streamB2PDF(request, env, filename) {
 
-    const headers = filterHeaders(request.headers, env);
+    const response = await getB2Object(
+        request,
+        env,
+        filename
+    );
 
-    const range = headers.get("Range");
+    const headers = new Headers(response.headers);
 
-    const isRangeRequest =
-        request.method === "GET" && !!range;
-
-    const client = new AwsClient({
-        accessKeyId: env.B2_APPLICATION_KEY_ID,
-        secretAccessKey: env.B2_APPLICATION_KEY,
-        service: "s3"
-    });
-
-    for (
-        let attempt = 1;
-        attempt <= RANGE_RETRY_ATTEMPTS;
-        attempt++
-    ) {
-
-        /*
-         * Sign the actual requested method.
-         * HEAD requests are now sent to B2.
-         */
-        const signedRequest = await client.sign(
-            url.toString(),
-            {
-                method: request.method,
-                headers: new Headers(headers)
-            }
-        );
-
-        const response = await fetch(signedRequest);
-
-        /*
-         * HEAD: Return B2 metadata directly.
-         */
-        if (request.method === "HEAD") {
-            return response;
-        }
-
-        /*
-         * Normal GET.
-         */
-        if (!isRangeRequest) {
-            return response;
-        }
-
-        /*
-         * Validate partial response.
-         */
-        if (response.status === 206) {
-
-            const contentRange =
-                response.headers.get("Content-Range");
-
-            const match = contentRange &&
-                contentRange.match(
-                    /^bytes (\d+)-(\d+)\/(\d+)$/
-                );
-
-            const requestedMatch = range.match(
-                /^bytes=(\d+)-(\d+)$/
-            );
-
-            if (
-                match &&
-                requestedMatch &&
-                Number(match[1]) === Number(requestedMatch[1]) &&
-                Number(match[2]) === Number(requestedMatch[2])
-            ) {
-                return response;
-            }
-
-            await response.body?.cancel();
-
-            return new Response(
-                "Invalid Content-Range returned by B2.",
-                { status: 502 }
-            );
-        }
-
-        /*
-         * B2 returned an error.
-         */
-        if (response.status !== 200) {
-
-            const errorBody = await response.text();
-
-            return new Response(
-                JSON.stringify({
-                    error: "B2 request failed",
-                    status: response.status,
-                    filename,
-                    b2Url: url.toString(),
-                    requestedRange: range,
-                    b2Response: errorBody
-                }, null, 2),
-                {
-                    status: 502,
-                    headers: {
-                        "Content-Type": "application/json"
-                    }
-                }
-            );
-        }
-
-        /*
-         * B2 ignored the Range header.
-         */
-        await response.body?.cancel();
-
-        return new Response(
-            "B2 did not honour the Range request.",
-            { status: 502 }
-        );
+    if (!headers.has("Content-Type")) {
+        headers.set("Content-Type", "application/pdf");
     }
 
+    headers.set("Accept-Ranges", "bytes");
+
     return new Response(
-        "Unable to retrieve PDF byte range.",
-        { status: 502 }
+        response.body,
+        {
+            status: response.status,
+            statusText: response.statusText,
+            headers
+        }
     );
 }
 
 
+/*
+ * ============================================================
+ * MAIN WORKER
+ * ============================================================
+ */
 
 export default {
+
     async fetch(request, env) {
+
         const origin = request.headers.get("Origin");
 
+
         /*
-         * CORS preflight.
+         * CORS PREFLIGHT
          */
         if (request.method === "OPTIONS") {
+
             if (!origin || !ALLOWED_ORIGINS.has(origin)) {
                 return new Response(null, {
                     status: 403
@@ -289,10 +265,8 @@ export default {
                 status: 204,
                 headers: {
                     "Access-Control-Allow-Origin": origin,
-                    "Access-Control-Allow-Methods":
-                        "GET, HEAD, OPTIONS",
-                    "Access-Control-Allow-Headers":
-                        "Range, Content-Type",
+                    "Access-Control-Allow-Methods": "GET, HEAD, OPTIONS",
+                    "Access-Control-Allow-Headers": "Range, Content-Type",
                     "Access-Control-Max-Age": "86400",
                     "Access-Control-Expose-Headers":
                         "Accept-Ranges, Content-Length, Content-Range, Content-Type, ETag, Last-Modified",
@@ -301,13 +275,15 @@ export default {
             });
         }
 
+
         /*
-         * Only GET and HEAD are allowed.
+         * METHOD VALIDATION
          */
         if (
             request.method !== "GET" &&
             request.method !== "HEAD"
         ) {
+
             return addCorsHeaders(
                 new Response(null, {
                     status: 405,
@@ -319,8 +295,9 @@ export default {
             );
         }
 
+
         /*
-         * Reject unknown origins.
+         * ORIGIN VALIDATION
          */
         if (origin && !ALLOWED_ORIGINS.has(origin)) {
             return new Response(null, {
@@ -328,15 +305,22 @@ export default {
             });
         }
 
+
+        /*
+         * FILENAME VALIDATION
+         */
         const url = new URL(request.url);
 
         let filename;
 
         try {
+
             filename = decodeURIComponent(
                 url.pathname.replace(/^\/+/, "")
             );
+
         } catch {
+
             return addCorsHeaders(
                 new Response("Invalid filename", {
                     status: 400
@@ -345,8 +329,9 @@ export default {
             );
         }
 
+
         /*
-         * Prevent path traversal.
+         * PREVENT PATH TRAVERSAL
          */
         if (
             !filename ||
@@ -354,6 +339,7 @@ export default {
             filename.includes("/") ||
             filename.includes("\\")
         ) {
+
             return addCorsHeaders(
                 new Response(null, {
                     status: 400
@@ -362,38 +348,43 @@ export default {
             );
         }
 
+
         /*
-         * Identify request type.
+         * ========================================================
+         * IDENTIFY ENDPOINT
+         * ========================================================
+         *
+         * document.pdf
+         * document.count
+         * document.pdf.count
          */
+
         const countRequest = filename.endsWith(".count");
 
-        const fragmentMatch =
-            filename.match(/^(.*)\.(\d)$/);
-
-        const isFragmentRequest = !!fragmentMatch;
-
-        /*
-         * Convert every endpoint to the actual B2 PDF filename.
-         *
-         * Example:
-         * 5348_base64encodedfilename.count
-         * 5348_base64encodedfilename.0
-         * 5348_base64encodedfilename.pdf
-         *
-         * All resolve to:
-         * 5348_base64encodedfilename.pdf
-         */
         let pdfFilename;
 
         if (countRequest) {
-            pdfFilename =
-                filename.slice(0, -".count".length) + ".pdf";
-        } else if (isFragmentRequest) {
-            pdfFilename =
-                fragmentMatch[1] + ".pdf";
+
+            pdfFilename = filename.slice(
+                0,
+                -".count".length
+            );
+
+            if (pdfFilename.endsWith(".pdf")) {
+                pdfFilename = pdfFilename.slice(
+                    0,
+                    -".pdf".length
+                );
+            }
+
+            pdfFilename += ".pdf";
+
         } else if (filename.endsWith(".pdf")) {
+
             pdfFilename = filename;
+
         } else {
+
             return addCorsHeaders(
                 new Response("Invalid PDF endpoint", {
                     status: 400
@@ -402,66 +393,26 @@ export default {
             );
         }
 
-        /*
-         * ============================================================
-         * GET PDF SIZE
-         * ============================================================
-         *
-         * Retrieve just one byte from B2.
-         * Content-Range provides the complete PDF size.
-         */
-			async function getPDFSize() {
-
-				const sizeRequest = new Request(request.url, {
-					method: "HEAD"
-				});
-
-				const response = await getB2Object(
-					sizeRequest,
-					env,
-					pdfFilename
-				);
-
-				if (!response.ok) {
-					return {
-						error: response
-					};
-				}
-
-				const totalBytes = Number(
-					response.headers.get("Content-Length")
-				);
-
-				if (!Number.isFinite(totalBytes) || totalBytes <= 0) {
-					return {
-						error: new Response(
-							"Unable to determine PDF size from B2 HEAD response",
-							{ status: 502 }
-						)
-					};
-				}
-
-				return {
-					totalBytes
-				};
-			}
 
         /*
-         * ============================================================
-         * FRAGMENT COUNT
-         * ============================================================
+         * ========================================================
+         * COUNT ENDPOINT
+         * ========================================================
          *
-         * GET .count
+         * GET:
+         * Returns JSON filesize and fragment information.
          *
-         * Returns:
-         * {
-         *   fragmentCount: 3,
-         *   totalBytes: 12345678,
-         *   fragmentSize: 4115226
-         * }
+         * HEAD:
+         * Returns metadata response.
          */
+
         if (countRequest) {
-            const size = await getPDFSize();
+
+            const size = await getPDFSize(
+                env,
+                pdfFilename,
+                request
+            );
 
             if (size.error) {
                 return addCorsHeaders(
@@ -469,11 +420,6 @@ export default {
                     request
                 );
             }
-
-            const TARGET_FRAGMENT_SIZE =
-                4 * 1024 * 1024;
-
-            const MAX_FRAGMENTS = 10;
 
             const fragmentCount = Math.min(
                 MAX_FRAGMENTS,
@@ -487,21 +433,26 @@ export default {
             );
 
             const fragmentSize = Math.ceil(
-                size.totalBytes /
-                fragmentCount
+                size.totalBytes / fragmentCount
             );
 
             const response = new Response(
-                JSON.stringify({
-                    fragmentCount,
-                    totalBytes: size.totalBytes,
-                    fragmentSize
-                }),
+                request.method === "HEAD"
+                    ? null
+                    : JSON.stringify({
+                        fragmentCount,
+                        totalBytes: size.totalBytes,
+                        fragmentSize
+                    }),
                 {
                     status: 200,
                     headers: {
                         "Content-Type":
-                            "application/json; charset=utf-8"
+                            "application/json; charset=utf-8",
+                        "Content-Length":
+                            request.method === "HEAD"
+                                ? "0"
+                                : undefined
                     }
                 }
             );
@@ -515,105 +466,19 @@ export default {
             );
         }
 
-		/*
-		 * ============================================================
-		 * FRAGMENT DOWNLOAD
-		 * ============================================================
-		 *
-		 * GET .0 through .8
-		 *
-		 * Each fragment retrieves a specific byte range
-		 * from the original PDF.
-		 */
-		if (isFragmentRequest) {
-			const fragmentIndex = Number(fragmentMatch[2]);
-
-			const size = await getPDFSize();
-
-			if (size.error) {
-				return addCorsHeaders(size.error, request);
-			}
-
-			const TARGET_FRAGMENT_SIZE = 4 * 1024 * 1024;
-			const MAX_FRAGMENTS = 10;
-
-			const fragmentCount = Math.min(
-				MAX_FRAGMENTS,
-				Math.max(
-					1,
-					Math.ceil(
-						size.totalBytes / TARGET_FRAGMENT_SIZE
-					)
-				)
-			);
-
-			if (fragmentIndex >= fragmentCount) {
-				return addCorsHeaders(
-					new Response("Fragment does not exist", {
-						status: 404
-					}),
-					request
-				);
-			}
-
-			const fragmentSize = Math.ceil(
-				size.totalBytes / fragmentCount
-			);
-
-			const start = fragmentIndex * fragmentSize;
-
-			const end = Math.min(
-				start + fragmentSize - 1,
-				size.totalBytes - 1
-			);
-
-			const rangeRequest = new Request(request.url, {
-				method: "GET",
-				headers: {
-					Range: `bytes=${start}-${end}`
-				}
-			});
-
-			console.log("FRAGMENT DEBUG:", {
-				originalURL: request.url,
-				filename,
-				pdfFilename,
-				fragmentIndex,
-				totalBytes: size.totalBytes,
-				fragmentCount,
-				fragmentSize,
-				start,
-				end,
-				generatedRange: `bytes=${start}-${end}`
-			});
-
-			
-			const response = await getB2Object(
-				rangeRequest,
-				env,
-				pdfFilename
-			);
-
-			return addCorsHeaders(
-				addCacheControl(
-					response,
-					PDF_CACHE_CONTROL
-				),
-				request
-			);
-		}
 
         /*
-         * ============================================================
-         * COMPLETE PDF
-         * ============================================================
+         * ========================================================
+         * COMPLETE PDF STREAMING
+         * ========================================================
          *
-         * GET  → B2 GET
-         * HEAD → locally handled by getB2Object
+         * GET  → Stream complete PDF from B2.
+         * HEAD → Return B2 metadata.
          *
-         * Normal browser Range requests are preserved.
+         * Browser Range requests are preserved.
          */
-        const response = await getB2Object(
+
+        const response = await streamB2PDF(
             request,
             env,
             pdfFilename
